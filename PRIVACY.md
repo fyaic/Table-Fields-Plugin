@@ -12,7 +12,7 @@ on your own device. It makes **no network requests**, stores **no API keys**, an
 | Feature | Default | Local files written | Data sent off device | Your control |
 | --- | --- | --- | --- | --- |
 | Render typed cells (checkbox, select, date, currency, percentage) | On for tables with a `table-fields` comment | None | None | Remove the comment, or disable the plugin |
-| Write-back (toggling a checkbox, picking a dropdown value) | On | Edits the current note only | None | Don't interact; edits only happen on your action |
+| Write-back (toggling a checkbox, picking a dropdown value, editing text on mobile) | On | Edits the current note only | None | Don't interact; edits only happen on your action |
 | Right-click column type / "Mark table" command | Manual | Edits the current note only | None | Only runs when you invoke it |
 | Copy AI skill (Settings → AI skill) | Manual | None | None | Writes text **to** your clipboard on click; the plugin never reads clipboard contents |
 

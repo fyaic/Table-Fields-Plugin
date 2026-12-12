@@ -60,6 +60,9 @@ them. Instead, `smartTableField` (a `StateField`) computes a `DecorationSet`:
 - When the selection intersects a table's range, that table is **skipped** → Obsidian shows raw
   source so the user can edit it directly. This is the deliberate "controls when idle, source when
   editing" behavior.
+- On mobile, text columns use a native `textarea` inside the widget. During a text edit,
+  `updateDOM` refreshes the source ranges for all cells while keeping the focused field and
+  its selection. Changes from outside the widget still rebuild it.
 - `editorLivePreviewField` gates the whole thing off in Source mode.
 
 Block-spanning replacements must come from a `StateField` (a view plugin throws on line-break

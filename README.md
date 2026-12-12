@@ -82,6 +82,9 @@ That's it. Click your checkboxes and dropdowns; everything saves back into the n
 
 ## Each field type keeps one kind of value tidy
 
+- **Text columns on mobile** — in Live Preview, tap a text cell to select or edit it. Changes
+  save as you type. Press Done to finish or Escape on a hardware keyboard to restore the value
+  from when you entered the cell. Pasted line breaks become spaces.
 - **Checkbox columns** — turn a column of `done / not done` into clickable boxes.
 - **Dropdown (select) columns** — give a column a fixed set of choices (like *Todo / Doing / Done*)
   so everyone uses the same words.

@@ -10,9 +10,8 @@
  *     *inactive* (rendered) tables. This is the stable path (Q3).
  *   - ctx.getSectionInfo(el) hands back the full doc text + the table's source line range,
  *     so we can locate and replace the exact cell on write-back.
- *   - When the user clicks into the table in Live Preview, Obsidian natively reverts it to
- *     source (known limitation) — controls simply aren't shown then. That is the honest,
- *     non-surprising fallback the PRD §9 describes, not a bug.
+ *   - Mobile Live Preview keeps native text fields alongside the interactive controls.
+ *     Source mode and selections inside the replaced range show the Markdown instead.
  *
  * Config lives in an HTML comment directly above the table (PRD §10, Strategy A), e.g.:
  *   <!-- table-fields id="tasks" v="1"
@@ -25,7 +24,7 @@
  *   -->
  */
 
-const { Plugin, Notice, MarkdownView, Menu, PluginSettingTab, MarkdownRenderer, Component, editorLivePreviewField } = require("obsidian");
+const { Plugin, Platform, Notice, MarkdownView, Menu, PluginSettingTab, MarkdownRenderer, Component, editorLivePreviewField } = require("obsidian");
 const { StateField, RangeSetBuilder } = require("@codemirror/state");
 const { EditorView, Decoration, WidgetType } = require("@codemirror/view");
 
@@ -82,12 +81,26 @@ function isChecked(raw) {
 	return /^\[[xX]\]$/.test(raw.trim());
 }
 
-// Split a Markdown table row into { parts, cellOffset } so cell index -> parts index.
+// Use the same boundaries for mobile edits and Reading view write-back.
+function rowPipes(line) {
+	const pipes = [];
+	for (let i = 0; i < line.length; i++) {
+		if (line[i] === "\\") i++; // skip escaped characters, including a literal pipe
+		else if (line[i] === "|") pipes.push(i);
+	}
+	return pipes;
+}
+
 function splitRow(line) {
-	const parts = line.split("|");
-	// leading pipe => parts[0] is empty/whitespace; cells begin at index 1
-	const leading = parts.length > 0 && parts[0].trim() === "";
-	return { parts, cellOffset: leading ? 1 : 0 };
+	const parts = [];
+	let start = 0;
+	for (const pipe of rowPipes(line)) {
+		parts.push(line.slice(start, pipe));
+		start = pipe + 1;
+	}
+	parts.push(line.slice(start));
+	const cellOffset = parts[0].trim() === "" ? 1 : 0;
+	return { parts, cellOffset };
 }
 
 function formatCurrency(raw, code) {
@@ -118,8 +131,7 @@ module.exports = class MarkdownSmartTablesPlugin extends Plugin {
 		// Reading view + inactive Live Preview content: markdown post-processor.
 		this.registerMarkdownPostProcessor((el, ctx) => this.enhanceTables(el, ctx));
 
-		// Live Preview (the native CM6-rendered table): a CodeMirror 6 editor extension
-		// that replaces the table's source lines with our own interactive table widget.
+		// Live Preview uses a widget with native mobile text fields.
 		this.registerEditorExtension(smartTableField);
 
 		this.addCommand({
@@ -387,8 +399,7 @@ function serializeConfig(config) {
 
 // Split a table row into cell segments with absolute doc offsets (between pipes).
 function getCellRanges(lineText, lineFrom) {
-	const pipes = [];
-	for (let i = 0; i < lineText.length; i++) if (lineText[i] === "|") pipes.push(i);
+	const pipes = rowPipes(lineText);
 	const cells = [];
 	for (let k = 0; k < pipes.length - 1; k++) {
 		const innerFrom = pipes[k] + 1;
@@ -403,17 +414,79 @@ function dispatchCell(view, cell, newValue) {
 	view.dispatch({ changes: { from: cell.from, to: cell.to, insert: " " + newValue + " " } });
 }
 
+// Preserve the native selection and keyboard while the editor maps a mobile edit.
+const mobileTables = new WeakMap();
+
+function renderMobileText(td, col, getCell, view, model) {
+	td.classList.add("tf-mobile-cell");
+	const size = td.createEl("span", { cls: "tf-mobile-size" });
+	size.setAttribute("aria-hidden", "true");
+	const input = td.createEl("textarea", { cls: "tf-mobile-text" });
+	input.setAttribute("aria-label", col.name);
+	input.setAttribute("enterkeyhint", "done");
+	input.rows = 1;
+	input.readOnly = view.state.readOnly;
+	input.value = getCell().text.trim().replace(/\\\|/g, "|");
+	let original = input.value;
+
+	function measure() {
+		size.textContent = input.value || "\u00a0";
+	}
+	measure();
+
+	function save() {
+		const cell = getCell();
+		if (view.state.readOnly || view.state.sliceDoc(cell.from, cell.to) !== cell.text) return;
+		// A pasted line break or pipe must never create a new table row or column.
+		if (input.value.includes("\n")) input.value = input.value.replace(/\n/g, " ");
+		measure();
+		const value = input.value.replace(/(\\*)\|/g, (match, slashes) =>
+			slashes.length % 2 ? match : "\\" + match);
+		if (cell.text === " " + value + " ") return;
+		model.editing = true;
+		try {
+			dispatchCell(view, cell, value);
+		} finally {
+			model.editing = false;
+		}
+	}
+
+	input.addEventListener("focus", () => { original = input.value; });
+	input.addEventListener("input", (event) => {
+		if (!event.isComposing) save();
+	});
+	input.addEventListener("compositionend", save);
+	input.addEventListener("keydown", (event) => {
+		if (event.isComposing || (event.key !== "Enter" && event.key !== "Escape")) return;
+		event.preventDefault();
+		if (event.key === "Escape") {
+			input.value = original;
+			save();
+		}
+		input.blur();
+	});
+	input.addEventListener("beforeinput", (event) => {
+		if (event.isComposing || event.inputType !== "insertLineBreak") return;
+		event.preventDefault();
+		input.blur();
+	});
+}
+
 // Render a single interactive/formatted cell into `td` for the Live Preview widget.
-function renderWidgetCell(td, col, cell, view) {
-	const raw = (cell.text || "").trim();
+function renderWidgetCell(td, col, getCell, view, model) {
+	const raw = (getCell().text || "").trim();
 	switch (col.type) {
+		case "text":
+			if (Platform.isMobile) renderMobileText(td, col, getCell, view, model);
+			else td.textContent = raw;
+			break;
 		case "checkbox": {
 			if (!CHECKBOX_RE.test(raw)) { td.textContent = raw; return; }
 			const input = td.createEl("input", { type: "checkbox" });
 			input.checked = isChecked(raw);
 			input.classList.add("tf-checkbox");
 			td.classList.add("tf-cell-center");
-			input.addEventListener("change", () => dispatchCell(view, cell, input.checked ? "[x]" : "[ ]"));
+			input.addEventListener("change", () => dispatchCell(view, getCell(), input.checked ? "[x]" : "[ ]"));
 			break;
 		}
 		case "select": {
@@ -426,7 +499,7 @@ function renderWidgetCell(td, col, cell, view) {
 				if (o === raw) opt.selected = true;
 			}
 			td.appendChild(select);
-			select.addEventListener("change", () => dispatchCell(view, cell, select.value));
+			select.addEventListener("change", () => dispatchCell(view, getCell(), select.value));
 			break;
 		}
 		case "currency": {
@@ -461,8 +534,17 @@ class SmartTableWidget extends WidgetType {
 	eq(other) {
 		return other && other.data && other.data.signature === this.data.signature;
 	}
+	updateDOM(wrap) {
+		const model = mobileTables.get(wrap);
+		if (!model?.editing) return false;
+		// A longer value shifts the ranges used by every later control in this table.
+		model.rows = this.data.rows;
+		return true;
+	}
 	toDOM(view) {
 		const wrap = activeDocument.createElement("div");
+		const model = { rows: this.data.rows, editing: false };
+		if (Platform.isMobile) mobileTables.set(wrap, model);
 		wrap.className = "tf-lp-wrap";
 		const table = activeDocument.createElement("table");
 		table.className = "tf-table tf-lp-table";
@@ -484,12 +566,13 @@ class SmartTableWidget extends WidgetType {
 		table.appendChild(thead);
 
 		const tbody = activeDocument.createElement("tbody");
-		for (const row of this.data.rows) {
+		for (const [rowIndex, row] of this.data.rows.entries()) {
 			const tr = activeDocument.createElement("tr");
 			row.cells.forEach((cell, colIndex) => {
 				const col = this.data.config.cols[colIndex];
 				const td = activeDocument.createElement("td");
-				if (col) renderWidgetCell(td, col, cell, view);
+				const getCell = () => model.rows[rowIndex].cells[colIndex];
+				if (col) renderWidgetCell(td, col, getCell, view, model);
 				else td.textContent = (cell.text || "").trim();
 				tr.appendChild(td);
 			});
