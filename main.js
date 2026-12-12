@@ -575,7 +575,9 @@ const smartTableField = StateField.define({
 		return buildSmartTableDecorations(state);
 	},
 	update(deco, tr) {
-		if (!tr.docChanged && !tr.selection) return deco;
+		// Changing editing modes can leave the document and cursor untouched.
+		if (!tr.docChanged && !tr.selection &&
+			tr.startState.field(editorLivePreviewField, false) === tr.state.field(editorLivePreviewField, false)) return deco;
 		return buildSmartTableDecorations(tr.state);
 	},
 	provide(f) {
