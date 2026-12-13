@@ -124,3 +124,20 @@
 .tf-lp-table th.tf-th {
 	cursor: context-menu;
 }
+
+/* Keep Obsidian's cell editor, drag handles and context menu. Only replace
+   the inactive display value. The native editor owns the focused cell. */
+.cm-table-widget .table-editor td > .tf-field {
+	display: block;
+	padding: var(--table-cell-padding);
+	pointer-events: none;
+}
+
+.cm-table-widget .table-editor td > .tf-field > :is(input, select) {
+	pointer-events: auto;
+}
+
+.cm-table-widget .table-editor td:has(> .tf-field) > .table-cell-wrapper:not([data-ignore-swipe]),
+.cm-table-widget .table-editor td:has(> .table-cell-wrapper[data-ignore-swipe]) > .tf-field {
+	display: none;
+}

@@ -6,13 +6,9 @@
  * write back to the EXACT Markdown source range, while the table stays a plain pipe table.
  *
  * Approach (grounded in research, matches decisions C5/C6):
- *   - registerMarkdownPostProcessor runs for BOTH Reading view and Live Preview's
- *     *inactive* (rendered) tables. This is the stable path (Q3).
- *   - ctx.getSectionInfo(el) hands back the full doc text + the table's source line range,
- *     so we can locate and replace the exact cell on write-back.
- *   - When the user clicks into the table in Live Preview, Obsidian natively reverts it to
- *     source (known limitation) — controls simply aren't shown then. That is the honest,
- *     non-surprising fallback the PRD §9 describes, not a bug.
+ *   - The post-processor enhances Reading view.
+ *   - Live Preview keeps Obsidian's own table and cell editor. Only inactive
+ *     typed values get extra controls. Older versions use the block widget.
  *
  * Config lives in an HTML comment directly above the table (PRD §10, Strategy A), e.g.:
  *   <!-- table-fields id="tasks" v="1"
@@ -25,9 +21,9 @@
  *   -->
  */
 
-const { Plugin, Notice, MarkdownView, Menu, PluginSettingTab, MarkdownRenderer, Component, editorLivePreviewField } = require("obsidian");
+const { Plugin, Notice, MarkdownView, Menu, PluginSettingTab, MarkdownRenderer, Component, editorLivePreviewField, requireApiVersion } = require("obsidian");
 const { StateField, RangeSetBuilder } = require("@codemirror/state");
-const { EditorView, Decoration, WidgetType } = require("@codemirror/view");
+const { EditorView, Decoration, ViewPlugin, WidgetType } = require("@codemirror/view");
 
 /* ------------------------------ config parsing ------------------------------ */
 
@@ -82,12 +78,26 @@ function isChecked(raw) {
 	return /^\[[xX]\]$/.test(raw.trim());
 }
 
-// Split a Markdown table row into { parts, cellOffset } so cell index -> parts index.
+// Use the same boundaries for Live Preview edits and Reading view write-back.
+function rowPipes(line) {
+	const pipes = [];
+	for (let i = 0; i < line.length; i++) {
+		if (line[i] === "\\") i++; // skip escaped characters, including a literal pipe
+		else if (line[i] === "|") pipes.push(i);
+	}
+	return pipes;
+}
+
 function splitRow(line) {
-	const parts = line.split("|");
-	// leading pipe => parts[0] is empty/whitespace; cells begin at index 1
-	const leading = parts.length > 0 && parts[0].trim() === "";
-	return { parts, cellOffset: leading ? 1 : 0 };
+	const parts = [];
+	let start = 0;
+	for (const pipe of rowPipes(line)) {
+		parts.push(line.slice(start, pipe));
+		start = pipe + 1;
+	}
+	parts.push(line.slice(start));
+	const cellOffset = parts[0].trim() === "" ? 1 : 0;
+	return { parts, cellOffset };
 }
 
 function formatCurrency(raw, code) {
@@ -115,12 +125,19 @@ function formatDate(raw) {
 
 module.exports = class MarkdownSmartTablesPlugin extends Plugin {
 	async onload() {
-		// Reading view + inactive Live Preview content: markdown post-processor.
+		// Reading view.
 		this.registerMarkdownPostProcessor((el, ctx) => this.enhanceTables(el, ctx));
 
-		// Live Preview (the native CM6-rendered table): a CodeMirror 6 editor extension
-		// that replaces the table's source lines with our own interactive table widget.
-		this.registerEditorExtension(smartTableField);
+		if (requireApiVersion("1.5.0")) {
+			this.registerEditorExtension([
+				nativeTableField,
+				ViewPlugin.define(view => new NativeTableFields(view, this)),
+			]);
+			this.registerEvent(this.app.workspace.on("editor-menu", menu => this.headerMenu?.(menu)));
+		} else {
+			// Earlier versions have no native table editor.
+			this.registerEditorExtension(smartTableField);
+		}
 
 		this.addCommand({
 			id: "mark-as-table-fields",
@@ -138,7 +155,7 @@ module.exports = class MarkdownSmartTablesPlugin extends Plugin {
 		console.log("[table-fields] unloaded");
 	}
 
-	/* --- rendering path (Reading view + inactive Live Preview tables) --- */
+	/* --- Reading view --- */
 
 	enhanceTables(el, ctx) {
 		try {
@@ -146,6 +163,7 @@ module.exports = class MarkdownSmartTablesPlugin extends Plugin {
 			if (tables.length === 0) return;
 			console.log("[tf] enhanceTables: found", tables.length, "table(s) in section");
 			for (const table of tables) {
+				if (table.closest(".cm-table-widget")) continue;
 				const info = ctx.getSectionInfo(el);
 				if (!info) {
 					console.log("[tf]  -> getSectionInfo returned NULL (cannot locate source lines)");
@@ -159,13 +177,14 @@ module.exports = class MarkdownSmartTablesPlugin extends Plugin {
 				);
 				if (!config || config.cols.length === 0) continue; // plain table -> untouched
 
+				const cols = columnsFor(config, splitRowCells(info.text.split("\n")[info.lineStart]));
 				table.classList.add("tf-table");
 				const rows = Array.from(table.querySelectorAll("tbody tr"));
 				console.log("[tf]  -> enhancing", rows.length, "row(s),", config.cols.length, "col(s)");
 				rows.forEach((tr, rowIndex) => {
 					const cells = Array.from(tr.children).filter((c) => c.tagName === "TD");
 					cells.forEach((td, colIndex) => {
-						const col = config.cols[colIndex];
+						const col = cols[colIndex];
 						if (!col) return;
 						this.enhanceCell(td, col, rowIndex, colIndex, el, ctx);
 					});
@@ -180,7 +199,7 @@ module.exports = class MarkdownSmartTablesPlugin extends Plugin {
 		const raw = (td.textContent || "").trim();
 		switch (col.type) {
 			case "checkbox": {
-				if (!CHECKBOX_RE.test(raw)) return;
+				if (raw && !CHECKBOX_RE.test(raw)) return;
 				const input = td.createEl("input", { type: "checkbox" });
 				input.checked = isChecked(raw);
 				input.classList.add("tf-checkbox");
@@ -195,7 +214,7 @@ module.exports = class MarkdownSmartTablesPlugin extends Plugin {
 			case "select": {
 				const select = activeDocument.createElement("select");
 				select.classList.add("tf-select");
-				const opts = col.options && col.options.length ? col.options : [raw];
+				const opts = col.options && col.options.length ? col.options.slice() : [raw];
 				if (!opts.includes(raw)) opts.unshift(raw); // keep current value selectable
 				for (const o of opts) {
 					const opt = select.createEl("option", { text: o });
@@ -338,9 +357,7 @@ function inferType(sample) {
 
 /* ============================================================================
  * Live Preview path — CodeMirror 6 editor extension.
- * Replaces each smart table's source lines with an interactive table widget,
- * unless the cursor is inside the table (then show source for editing).
- * Only active in Live Preview (editorLivePreviewField); Source mode stays raw.
+ * The native table handles selection, editing and structural commands.
  * ==========================================================================*/
 
 // Scan the whole document for smart tables. Returns, per table, the config plus
@@ -387,8 +404,10 @@ function serializeConfig(config) {
 
 // Split a table row into cell segments with absolute doc offsets (between pipes).
 function getCellRanges(lineText, lineFrom) {
-	const pipes = [];
-	for (let i = 0; i < lineText.length; i++) if (lineText[i] === "|") pipes.push(i);
+	const pipes = rowPipes(lineText);
+	if (!pipes.length) return [];
+	if (lineText.slice(0, pipes[0]).trim()) pipes.unshift(-1);
+	if (lineText.slice(pipes[pipes.length - 1] + 1).trim()) pipes.push(lineText.length);
 	const cells = [];
 	for (let k = 0; k < pipes.length - 1; k++) {
 		const innerFrom = pipes[k] + 1;
@@ -403,56 +422,7 @@ function dispatchCell(view, cell, newValue) {
 	view.dispatch({ changes: { from: cell.from, to: cell.to, insert: " " + newValue + " " } });
 }
 
-// Render a single interactive/formatted cell into `td` for the Live Preview widget.
-function renderWidgetCell(td, col, cell, view) {
-	const raw = (cell.text || "").trim();
-	switch (col.type) {
-		case "checkbox": {
-			if (!CHECKBOX_RE.test(raw)) { td.textContent = raw; return; }
-			const input = td.createEl("input", { type: "checkbox" });
-			input.checked = isChecked(raw);
-			input.classList.add("tf-checkbox");
-			td.classList.add("tf-cell-center");
-			input.addEventListener("change", () => dispatchCell(view, cell, input.checked ? "[x]" : "[ ]"));
-			break;
-		}
-		case "select": {
-			const select = activeDocument.createElement("select");
-			select.classList.add("tf-select");
-			const opts = col.options && col.options.length ? col.options.slice() : [raw];
-			if (!opts.includes(raw)) opts.unshift(raw);
-			for (const o of opts) {
-				const opt = select.createEl("option", { text: o });
-				if (o === raw) opt.selected = true;
-			}
-			td.appendChild(select);
-			select.addEventListener("change", () => dispatchCell(view, cell, select.value));
-			break;
-		}
-		case "currency": {
-			const f = formatCurrency(raw, col.options && col.options[0]);
-			td.textContent = f != null ? f : raw;
-			td.classList.add("tf-cell-right");
-			break;
-		}
-		case "percentage": {
-			td.textContent = raw;
-			td.classList.add("tf-cell-right");
-			break;
-		}
-		case "date": {
-			const f = formatDate(raw);
-			td.textContent = f != null ? f : raw;
-			if (f != null) td.setAttr("title", raw);
-			td.classList.add("tf-cell-date");
-			break;
-		}
-		default:
-			td.textContent = raw;
-	}
-}
-
-// The block widget that renders a whole smart table interactively in Live Preview.
+// Live Preview before Obsidian 1.5. Only these versions replace the entire table.
 class SmartTableWidget extends WidgetType {
 	constructor(data) {
 		super();
@@ -476,7 +446,8 @@ class SmartTableWidget extends WidgetType {
 			th.setAttr("title", "Right-click to set column type");
 			th.addEventListener("contextmenu", (evt) => {
 				evt.preventDefault();
-				this.showColumnMenu(view, colIndex, col, evt);
+				const info = { ...this.data.configRange, config: this.data.config, cols: this.data.config.cols };
+				showColumnMenu(view, null, colIndex, info, evt);
 			});
 			htr.appendChild(th);
 		});
@@ -489,8 +460,10 @@ class SmartTableWidget extends WidgetType {
 			row.cells.forEach((cell, colIndex) => {
 				const col = this.data.config.cols[colIndex];
 				const td = activeDocument.createElement("td");
-				if (col) renderWidgetCell(td, col, cell, view);
-				else td.textContent = (cell.text || "").trim();
+				const raw = cell.text.trim();
+				const display = fieldDisplay(col, raw);
+				if (display == null) td.textContent = raw;
+				else renderLiveField(td, col, raw, display, view.state.readOnly, value => dispatchCell(view, cell, value));
 				tr.appendChild(td);
 			});
 			tbody.appendChild(tr);
@@ -498,30 +471,6 @@ class SmartTableWidget extends WidgetType {
 		table.appendChild(tbody);
 		wrap.appendChild(table);
 		return wrap;
-	}
-	// Right-click a header -> pick the column's type (rewrites the config comment).
-	showColumnMenu(view, colIndex, col, evt) {
-		const menu = new Menu();
-		menu.addItem((i) => i.setTitle("Column: " + col.name).setDisabled(true));
-		menu.addSeparator();
-		const types = ["text", "checkbox", "select", "date", "currency", "percentage"];
-		for (const ty of types) {
-			menu.addItem((item) => {
-				item
-					.setTitle(ty)
-					.setChecked(col.type === ty)
-					.onClick(() => {
-						const cols = this.data.config.cols.map((c, i) =>
-							i === colIndex ? Object.assign({}, c, { type: ty }) : c
-						);
-						const cfg = { id: this.data.config.id, version: this.data.config.version, cols };
-						view.dispatch({
-							changes: { from: this.data.configRange.from, to: this.data.configRange.to, insert: serializeConfig(cfg) },
-						});
-					});
-			});
-		}
-		menu.showAtMouseEvent(evt);
 	}
 
 	// Let our controls handle their own events instead of the editor.
@@ -583,6 +532,216 @@ const smartTableField = StateField.define({
 	},
 });
 
+// Leave the Markdown table to Obsidian. Only the configuration comment is folded.
+function tableState(state, previous) {
+	const builder = new RangeSetBuilder();
+	const tables = previous || new Map();
+	if (!state.field(editorLivePreviewField, false)) return { tables: new Map(), decorations: Decoration.none };
+
+	if (!previous) {
+		for (const t of findSmartTables(state.doc.toString())) {
+			const header = state.doc.line(t.headerLine + 1);
+			tables.set(header.number, {
+				header: header.number,
+				from: state.doc.line(t.configStartLine + 1).from,
+				to: state.doc.line(t.commentEndLine + 1).to,
+				config: t.config,
+				cols: columnsFor(t.config, splitRowCells(header.text)),
+			});
+		}
+	}
+	for (const { from, to } of tables.values()) {
+		if (state.selection.ranges.some(s => s.to >= from && s.from <= to)) continue;
+		builder.add(from, to, Decoration.replace({ block: true }));
+	}
+	return { tables, decorations: builder.finish() };
+}
+
+const nativeTableField = StateField.define({
+	create: state => tableState(state),
+	update(value, tr) {
+		if (tr.docChanged || tr.startState.field(editorLivePreviewField, false) !== tr.state.field(editorLivePreviewField, false)) {
+			return tableState(tr.state);
+		}
+		return tr.selection ? tableState(tr.state, value.tables) : value;
+	},
+	provide: field => EditorView.decorations.from(field, value => value.decorations),
+});
+
+// A column may have moved or been inserted by the native table editor. Prefer
+// header names. Use positional types for a renamed column only if unambiguous.
+function columnsFor(config, headers) {
+	const cols = config.cols;
+	return headers.map((name, i) => {
+		const match = cols[i]?.name === name ? cols[i] : cols.find(c => name && c.name === name);
+		if (match) return match;
+		if (cols.length === headers.length && !headers.includes(cols[i].name)) return { ...cols[i], name };
+		return { name, type: "text", options: [] };
+	});
+}
+
+function tableAt(view, table) {
+	const widget = table.closest(".cm-table-widget");
+	if (!widget || widget.closest(".cm-editor") !== view.dom || !view.contentDOM.contains(widget)) return null;
+	const line = view.state.doc.lineAt(view.posAtDOM(widget));
+	return view.state.field(nativeTableField).tables.get(line.number);
+}
+
+function showColumnMenu(view, table, column, info, event) {
+	const menu = new Menu();
+	menu.addItem(item => item.setTitle("Column: " + info.cols[column].name).setDisabled(true));
+	menu.addSeparator();
+	for (const type of ["text", "checkbox", "select", "date", "currency", "percentage"]) {
+		menu.addItem(item => item.setTitle(type).setChecked(info.cols[column].type === type).onClick(() => {
+			if (view.state.readOnly || (table && tableAt(view, table) !== info)) return;
+			const cols = info.cols.map((col, i) => i === column ? { ...col, type } : col);
+			view.dispatch({ changes: { from: info.from, to: info.to, insert: serializeConfig({ ...info.config, cols }) } });
+		}));
+	}
+	menu.showAtMouseEvent(event);
+}
+
+// Read positions from the current document, including after a row edit or undo.
+function rowCells(view, info, row) {
+	const number = info.header + 2 + row.sectionRowIndex;
+	if (row.sectionRowIndex < 0 || number > view.state.doc.lines) return [];
+	const line = view.state.doc.line(number);
+	return getCellRanges(line.text, line.from);
+}
+
+function fieldDisplay(col, raw) {
+	if (raw === undefined) return null;
+	switch (col?.type) {
+		case "checkbox": return !raw || CHECKBOX_RE.test(raw) ? "checkbox" : null;
+		case "select": return "select";
+		case "date": return formatDate(raw);
+		case "currency": return raw ? formatCurrency(raw, col.options?.[0]) : null;
+		case "percentage": return raw || null;
+		default: return null;
+	}
+}
+
+function enhanceLiveCell(view, table, td, col, cell) {
+	const raw = cell?.text.trim();
+	const old = td.querySelector(":scope > .tf-field");
+	const display = fieldDisplay(col, raw);
+	if (display == null) {
+		old?.remove();
+		return;
+	}
+	const key = JSON.stringify([col, raw, view.state.readOnly]);
+	if (old?.tfKey === key) return;
+	old?.remove();
+	const field = td.createEl("span", { cls: "tf-field" });
+	field.tfKey = key;
+	const write = value => {
+		if (view.state.readOnly || !td.contains(field)) return;
+		const info = tableAt(view, table);
+		if (info?.cols[td.cellIndex]?.type !== col.type) return;
+		const now = rowCells(view, info, td.parentElement)[td.cellIndex];
+		if (now?.text.trim() !== raw) return;
+		dispatchCell(view, now, value);
+	};
+	renderLiveField(field, col, raw, display, view.state.readOnly, write);
+}
+
+function renderLiveField(field, col, raw, display, readOnly, write) {
+	const type = col.type;
+	let control;
+	if (type === "checkbox") {
+		field.classList.add("tf-cell-center");
+		control = field.createEl("input", { type: "checkbox", cls: "tf-checkbox" });
+		control.checked = isChecked(raw);
+		control.addEventListener("change", () => write(control.checked ? "[x]" : "[ ]"));
+	} else if (type === "select") {
+		control = field.createEl("select", { cls: "tf-select" });
+		const opts = col.options || [];
+		for (const value of opts.includes(raw) ? opts : [raw, ...opts]) {
+			control.createEl("option", { text: value }).value = value;
+		}
+		control.value = raw;
+		control.addEventListener("change", () => write(control.value));
+	} else {
+		field.textContent = display;
+		field.classList.add(type === "date" ? "tf-cell-date" : "tf-cell-right");
+		if (type === "date") field.title = raw;
+		return;
+	}
+	control.disabled = readOnly;
+	control.setAttribute("aria-label", col.name);
+	// A click on a control must not start a second, native text edit underneath.
+	for (const type of ["pointerdown", "mousedown", "touchstart", "click", "keydown"]) {
+		control.addEventListener(type, event => event.stopPropagation());
+	}
+}
+
+class NativeTableFields {
+	constructor(view, plugin) {
+		this.view = view;
+		this.onContextMenu = event => {
+			const th = event.target.closest?.("th");
+			const table = th?.closest("table.table-editor");
+			if (!table || view.state.readOnly) return;
+			const info = tableAt(view, table);
+			const index = th.cellIndex;
+			if (!info?.cols[index]) return;
+			// Obsidian emits editor-menu while handling the same contextmenu.
+			const add = menu => menu.addItem(item => item.setTitle("Table Fields: Column type")
+				.setIcon("table-properties").onClick(() => showColumnMenu(view, table, index, info, event)));
+			plugin.headerMenu = add;
+			queueMicrotask(() => { if (plugin.headerMenu === add) plugin.headerMenu = null; });
+		};
+		view.dom.addEventListener("contextmenu", this.onContextMenu, true);
+		// Native cells are also redrawn asynchronously, after the CM update.
+		this.observer = new MutationObserver(changes => {
+			if (!view.state.field(nativeTableField, false)?.tables.size) return;
+			if (changes.some(change => [...change.addedNodes, ...change.removedNodes]
+				.some(n => n.nodeType === 1 && !n.classList.contains("tf-field") &&
+					(n.matches(".cm-table-widget, table.table-editor, tr, td, .table-cell-wrapper") || n.querySelector(".cm-table-widget"))))) {
+				this.schedule();
+			}
+		});
+		this.observer.observe(view.contentDOM, { childList: true, subtree: true });
+		this.schedule();
+	}
+	update(update) {
+		if (update.docChanged || update.viewportChanged || update.startState.readOnly !== update.state.readOnly ||
+			update.startState.field(editorLivePreviewField, false) !== update.state.field(editorLivePreviewField, false)) this.schedule();
+	}
+	schedule() {
+		if (this.pending) return;
+		const hasTables = this.view.state.field(nativeTableField).tables.size > 0;
+		if (!hasTables && !this.hadTables) return;
+		this.hadTables = hasTables;
+		this.pending = true;
+		queueMicrotask(() => {
+			this.pending = false;
+			if (!this.destroyed) this.refresh();
+		});
+	}
+	refresh() {
+		const view = this.view;
+		for (const table of view.contentDOM.querySelectorAll(".cm-table-widget table.table-editor")) {
+			if (table.closest(".cm-editor") !== view.dom) continue;
+			const info = tableAt(view, table);
+			if (!info) {
+				table.querySelectorAll(".tf-field").forEach(field => field.remove());
+				continue;
+			}
+			for (const row of table.tBodies[0]?.rows || []) {
+				const cells = rowCells(view, info, row);
+				for (const td of row.cells) enhanceLiveCell(view, table, td, info.cols[td.cellIndex], cells[td.cellIndex]);
+			}
+		}
+	}
+	destroy() {
+		this.destroyed = true;
+		this.observer.disconnect();
+		this.view.dom.removeEventListener("contextmenu", this.onContextMenu, true);
+		this.view.contentDOM.querySelectorAll(".cm-table-widget .tf-field").forEach(field => field.remove());
+	}
+}
+
 /* ============================================================================
  * Settings tab — two sub-tabs: "Usage guide" and "AI skill" (copy-paste).
  * ==========================================================================*/
@@ -602,7 +761,7 @@ function buildUsageMd(img) {
 	"- **Dropdowns** — pick a status or category from a fixed list, so values never drift.",
 	"- **Money, %, and dates that look right** — amounts line up with a currency symbol, dates read",
 	"  in your local format, percentages align neatly.",
-	"- **Right-click a column header** to set what it is — no config screen to hunt through.",
+	"- **Right-click a header** to change its type. In Obsidian 1.5 or later, choose **Table Fields: Column type**.",
 	"- **Works while you read *and* while you edit.**",
 	"- **Nothing locked in** — it is always a plain Markdown table on disk.",
 	"",
@@ -622,8 +781,10 @@ function buildUsageMd(img) {
 	"    | Draft PRD | Doing  | 2026-07-22 | [x]  |",
 	"",
 	"Or: put your cursor in any normal table and run the command **Table Fields: Mark table under",
-	"cursor as Table Fields** — it sets up the columns from your data. Then right-click a header to",
-	"change a type.",
+	"cursor as Table Fields** — it sets up the columns from your data.",
+	"",
+	"In Obsidian 1.5 or later, click a text cell in Live Preview and run **Table: Add row below**",
+	"from the command palette. Right-click a cell for the other native table actions.",
 	"",
 	"![Right-click a column header to choose its field type.](" + img("02-field-type-menu.png") + ")",
 	"",

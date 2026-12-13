@@ -14,25 +14,25 @@ flowchart TD
     MD --> PARSE["解析层<br/>findSmartTables · parseConfigBlock<br/>getCellRanges"]
 
     PARSE --> RV["阅读视图<br/>registerMarkdownPostProcessor<br/>→ enhanceTables()"]
-    PARSE --> LP["实时预览<br/>CM6 StateField (smartTableField)<br/>→ buildSmartTableDecorations()"]
+    PARSE --> LP["实时预览<br/>requireApiVersion(1.5.0)"]
     PARSE --> SM["源码模式<br/>editorLivePreviewField 守卫<br/>→ 不处理，保持原始 Markdown"]
 
     RV --> CELLS["可交互 / 格式化单元格<br/>checkbox · select · date · currency · percentage"]
-    LP --> WIDGET["SmartTableWidget (块级 Decoration.replace)<br/>渲染自己的 &lt;table&gt;"]
-    WIDGET --> CELLS
-    WIDGET --> MENU["右键表头<br/>showColumnMenu() → Obsidian Menu"]
+    LP --> LEGACY["Obsidian &lt; 1.5<br/>SmartTableWidget"]
+    LEGACY --> CELLS
+    LP --> NATIVE["Obsidian 原生表格编辑器<br/>NativeTableFields"]
+    NATIVE --> CELLS
+    NATIVE --> MENU["表头菜单<br/>editor-menu → showColumnMenu()"]
 
     CELLS -->|"勾选 / 选择"| WB["回写<br/>editor.setLine · vault.process · view.dispatch"]
     MENU -->|"设类型"| WCFG["重写配置注释<br/>serializeConfig()"]
 
     WB --> MD
     WCFG --> MD
-
-    LP -. "光标进入表格范围" .-> RAW["回落源码<br/>(跳过该装饰)"]
 ```
 
 Markdown 笔记是**唯一真源**。没有任何东西存在笔记之外——配置就在每张表上方的 HTML 注释里，每次编辑都
-直接写回 pipe 表格。三个渲染面读的是同一份源码，只有实时预览会替换渲染。
+直接写回 pipe 表格。实时预览和阅读视图共用同一套列定义。
 
 ## 各功能如何实现
 
@@ -43,33 +43,28 @@ Markdown 笔记是**唯一真源**。没有任何东西存在笔记之外——�
 
 ### 阅读视图 —— markdown 后处理器
 `registerMarkdownPostProcessor` 按渲染块触发。`enhanceTables()` 用 `ctx.getSectionInfo(el)` 取回
-表格的**源码行区间**，匹配配置，然后把每个 `<td>` 改写成控件（`enhanceCell`）。这是低风险路径，
-阅读视图和"非活动的"实时预览块都走它。
+表格的**源码行区间**，匹配配置，再用 `enhanceCell` 增强相应单元格，跳过实时预览中的原生表格。
 
-### 实时预览 —— CodeMirror 6 状态字段
-Obsidian 用自己的 CM6 扩展渲染实时预览里的表格，后处理器够不着它。于是用 `smartTableField`
-（一个 `StateField`）计算 `DecorationSet`：
+### 实时预览 —— 保留原生表格编辑器
+在 Obsidian 1.5 及以上版本中，插件注册原生表格扩展。旧版本保留原来的
+`smartTableField` 和 `SmartTableWidget`。两种路径共用字段渲染和列类型菜单。
 
-- 对每张"光标不在其源码范围内"的表格，加一个**块级** `Decoration.replace({ widget, block: true })`，
-  覆盖配置注释 + 表格行，渲染一个 `SmartTableWidget`（我们自己的可交互 `<table>`）。
-- 当选区与某表范围相交，就**跳过**该表 → Obsidian 显示原始源码，让用户直接编辑。这就是刻意设计的
-  "空闲时给控件、编辑时给源码"。
-- `editorLivePreviewField` 在源码模式下整体关闭它。
+`nativeTableField` 按表头行号索引列定义。块级装饰仅隐藏配置注释，选中注释后即可查看源码。
+源码模式下不添加装饰或控件。
 
-跨行的替换装饰必须由 `StateField` 提供（view plugin 对跨换行替换会抛错），所以这里用 field 而非
-view plugin。
+`NativeTableFields` 在 Obsidian 的 `.cm-table-widget` 中为非编辑状态的单元格添加控件。
+焦点、选区、文字输入和表格命令仍由原生编辑器处理。视图插件在文档或可视区域变化后刷新控件，
+并监听表格的异步重绘。没有匹配的原生表格时，编辑器保持原样。
 
-### 回写到精确的源码区间
-单元格偏移由 `getCellRanges()` 计算（两个竖线之间的字符区间）。编辑控件时精确替换该区间：
+### 回写
+控件值改变时，`tableAt` 定位当前表头，`rowCells` 根据当前行索引和 `getCellRanges` 找到源码区间。
+确认列类型和原值匹配后才提交修改。阅读视图使用当前编辑器的 `setLine`，必要时使用 `vault.process`。
+空白复选框仅在勾选时写入。
 
-- 实时预览 widget → `view.dispatch({ changes: { from, to, insert } })`（`dispatchCell`）。
-- 阅读视图 → 当前 `MarkdownView` 编辑器的 `setLine`，或退回 `vault.process`。
-
-值以规范形存储（`[x]`/`[ ]`、ISO 日期、纯数字、`NN%`）；格式化只在显示层。
-
-### 右键设列类型
-`SmartTableWidget.showColumnMenu()` 在右键表头时弹出 Obsidian `Menu`。选一个类型就重建配置对象，
-用 `serializeConfig()` 覆盖注释所在源码区间——无设置界面、无侧栏。
+### 列类型
+移动列后，`columnsFor` 按表头名称匹配类型，建议各列使用不同名称。改名时，如果列数不变且旧名称
+已不存在，可按位置匹配。调整表格结构时不改写配置注释。右键单击已配置的表头时，插件通过
+`editor-menu` 添加 **Table Fields: Column type** 菜单项。选定类型后，`serializeConfig` 按当前列顺序重写注释。
 
 ### "标记表格"命令
 `markTableAsSmart()` 找到光标周围的表格，从一行样本数据推断每列类型（`inferType`：checkbox / date /
@@ -83,18 +78,15 @@ percentage / currency / text），插入一段现成的配置注释。
 | `findConfigForTable` / `findSmartTables` | 为表格定位配置（阅读视图 / 全文扫描） |
 | `getCellRanges` | 每个单元格的字符偏移（竖线之间）——回写的基础 |
 | `enhanceTables` / `enhanceCell` | 阅读视图渲染 + 控件 |
-| `smartTableField` / `buildSmartTableDecorations` | 实时预览的 CM6 装饰 |
-| `SmartTableWidget` | 块级 widget：渲染可交互表格 + 右键菜单 |
-| `renderWidgetCell` / `dispatchCell` | 实时预览单元格控件 + 回写 |
+| `nativeTableField` / `tableState` | 索引表头并折叠配置注释 |
+| `NativeTableFields` / `enhanceLiveCell` | 为实时预览中的原生表格添加控件 |
+| `tableAt` / `rowCells` | 定位当前表格和行对应的源码区间 |
 | `MarkdownSmartTablesPlugin` | `onload`：注册后处理器、编辑器扩展、命令 |
 
 ## 如何扩展
 
-- **新列类型：** 在 `enhanceCell`（阅读）和 `renderWidgetCell`（实时预览）各加一个 `case`；把它加进
-  `showColumnMenu` 的 `types` 列表，如需自动识别再加进 `inferType`。
-- **新右键动作**（增删行、编辑选项、排序）：在 `showColumnMenu` 里加 `menu.addItem`（或在单元格上加
-  `contextmenu`），用 `getCellRanges` / 表格行区间算出目标源码区间，再 `view.dispatch` 做文本编辑。
-  一切都是源码文本变换——无需新存储。
+添加列类型时，更新 `enhanceCell`、`fieldDisplay`、`renderLiveField` 和 `showColumnMenu`。如需自动识别，再更新
+`inferType`。行列操作由 Obsidian 原生编辑器处理。
 
 ## 开发与构建
 
@@ -107,3 +99,10 @@ percentage / currency / text），插入一段现成的配置注释。
 
 纯逻辑（配置解析、pipe 单元格区间替换、加载/接线）用一套离线 Node 测试验证——stub 掉 `obsidian` 模块，
 不需要 Obsidian 图形界面。CM6 实时预览路径和后处理器路径在 Obsidian 里对着示例笔记手动验证。
+
+在桌面端和移动端的实时预览中编辑文本单元格，运行 **Table: Add row below**，编辑新行、勾选复选框并选择下拉选项。
+移动该行后再次切换复选框，确认只有目标单元格发生变化。移动列、调整对齐方式，检查表头菜单中是否同时包含
+**Table** 和 **Table Fields: Column type**。在源码模式核对 Markdown，再切换到阅读视图和实时预览检查控件。
+在测试表格旁放一张未配置的普通表格，确认其保持原样。
+
+在 1.5 之前的版本中，确认只显示一个旧版表格组件，复选框、下拉列表和表头菜单都能正常使用。
